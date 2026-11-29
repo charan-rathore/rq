@@ -15,6 +15,9 @@ from uuid import uuid4
 
 from redis import ConnectionPool, Redis
 from redis.client import Pipeline
+from redis.exceptions import AuthenticationError, AuthorizationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from .connections import parse_connection
 from .defaults import (
@@ -348,19 +351,34 @@ class RQScheduler:
 
     def work(self):
         self._install_signal_handlers()
-        self.register_birth()
+        needs_registration = True
+        retrying = False
 
-        while True:
-            if self._stop_requested:
-                self.stop()
-                break
+        while not self._stop_requested:
+            try:
+                if needs_registration:
+                    self.register_birth()
+                    needs_registration = False
 
-            if self.should_reacquire_locks:
-                self.acquire_locks()
+                if self.should_reacquire_locks:
+                    self.acquire_locks()
 
-            self.heartbeat()
-            self.enqueue_scheduled_jobs()
+                self.heartbeat()
+                self.enqueue_scheduled_jobs()
+            except (AuthenticationError, AuthorizationError):
+                raise
+            except (RedisConnectionError, RedisTimeoutError) as exc:
+                if not retrying:
+                    self.log.warning('Scheduler lost its Redis connection, retrying: %s', exc)
+                retrying = True
+                # The metadata may expire during the outage. Recreate the full
+                # hash and verify lock ownership before reading the registries.
+                needs_registration = True
+            else:
+                retrying = False
             time.sleep(self.interval)
+
+        self.stop()
 
 
 def run(scheduler):

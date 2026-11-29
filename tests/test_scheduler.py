@@ -430,6 +430,46 @@ class TestScheduler(RQTestCase):
         self.assertEqual(scheduler._acquired_locks, set())
         self.assertFalse(self.connection.exists(scheduler.key))
 
+    def test_work_recovers_after_losing_redis_during_enqueue(self):
+        queue = Queue('scheduler-recovery', connection=self.connection)
+        registry = ScheduledJobRegistry(queue=queue)
+        scheduler = RQScheduler([queue], self.connection)
+        scheduler.acquire_locks()
+        first = Job.create('myfunc', connection=self.connection)
+        first.save()
+        registry.schedule(first, datetime(2019, 1, 1, tzinfo=timezone.utc))
+        enqueue_scheduled_jobs = scheduler.enqueue_scheduled_jobs
+
+        def lost_reply():
+            # Redis committed this enqueue, but the scheduler did not get the reply.
+            enqueue_scheduled_jobs()
+            raise redis.exceptions.ConnectionError('connection closed after EXEC')
+
+        second = Job.create('myfunc', connection=self.connection)
+        steps = iter([lost_reply, enqueue_scheduled_jobs])
+
+        def tick(_interval):
+            if queue.job_ids == [first.id]:
+                # Redis expires scheduler metadata during the outage.
+                self.connection.delete(scheduler.key)
+                second.save()
+                registry.schedule(second, datetime(2019, 1, 1, tzinfo=timezone.utc))
+            else:
+                recovered = RQScheduler.fetch(scheduler.name, self.connection)
+                self.assertEqual(recovered.pid, os.getpid())
+                self.assertEqual(recovered._queue_names, {queue.name})
+                scheduler.request_stop()
+
+        with (
+            mock.patch.object(scheduler, '_install_signal_handlers'),
+            mock.patch.object(scheduler, 'enqueue_scheduled_jobs', side_effect=lambda: next(steps)()),
+            mock.patch('rq.scheduler.time.sleep', side_effect=tick),
+        ):
+            scheduler.work()
+
+        self.assertEqual(queue.job_ids, [first.id, second.id])
+        self.assertEqual(registry.get_jobs_to_schedule(current_timestamp()), [])
+
     def test_enqueue_scheduled_jobs(self):
         """Scheduler can enqueue scheduled jobs"""
         queue = Queue(connection=self.connection)
